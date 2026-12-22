@@ -61,7 +61,7 @@ service cloud.firestore {
 
       match /members/{uid} {
         // Reading the board: only for users who are members of this league.
-        allow get, list, query: if isLeagueMember(code);
+        allow get, list: if isLeagueMember(code);
         // Writing: only your own member doc, only under an existing league,
         // and only with valid fields.
         allow create, update: if isSignedIn() && uid == request.auth.uid
