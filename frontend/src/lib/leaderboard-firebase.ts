@@ -14,9 +14,11 @@ import type { FirebaseApp } from 'firebase/app'
 import type { Auth } from 'firebase/auth'
 import type { DocumentSnapshot, Firestore } from 'firebase/firestore'
 
-import { firebaseConfig } from './leaderboard-config.ts'
+import { firebaseConfig, friendsEnabled } from './leaderboard-config.ts'
+import { leaderboardStats } from './leaderboard-stats.ts'
+import type { State } from '../types/model.ts'
 
-/** What the client computes from local data and uploads (Phase 2 fills the numbers). */
+/** What the client computes from local data and uploads (lib/leaderboard-stats.ts). */
 export type MemberStats = {
   name: string
   weekKey: string // ISO week of the member's latest workout, '' when never worked out
@@ -45,6 +47,19 @@ export function makeInviteCode(length = 10): string {
   let out = ''
   for (const b of bytes) out += CODE_ALPHABET.charAt(b % CODE_ALPHABET.length)
   return out
+}
+
+const CODE_MAX = 32 // generous ceiling: the longest practical makeInviteCode length is 16
+const CODE_RE = /^[0-9A-HJ-KM-NP-TV-Z]+$/ // the same 32 characters as CODE_ALPHABET
+
+/**
+ * Could makeInviteCode have made this code? Crockford base32 (no I, L, O, U),
+ * trimmed and upper-cased first. The join screen validates a typed code with
+ * this before spending a network round-trip on a guess.
+ */
+export function isValidCode(code: string): boolean {
+  const c = String(code ?? '').trim().toUpperCase()
+  return c.length > 0 && c.length <= CODE_MAX && CODE_RE.test(c)
 }
 
 let app: FirebaseApp | null = null
@@ -120,43 +135,111 @@ function toMember(d: DocumentSnapshot): LeagueMember {
   }
 }
 
+// ---- League membership (localStorage) --------------------------------------
+//
+// Which league this install joined, remembered locally so a finished workout
+// knows where to upload and the Friends screen can reopen without retyping the
+// code. Deliberately not in Firestore: it is device-local state, and the rules
+// never see it.
+export const LEAGUE_KEY = '***'
+
+export type LeagueState = { inviteCode: string; displayName: string; joinedAt: number }
+
+/**
+ * The league this install joined, or null. Anything unreadable, impossible or
+ * corrupt reads as "not joined" — a fresh install, a private-mode browser, or a
+ * hand-edited value all take the same safe path.
+ */
+export function getLeagueState(): LeagueState | null {
+  let raw: string | null = null
+  try {
+    raw = localStorage.getItem(LEAGUE_KEY)
+  } catch {
+    return null
+  }
+  if (!raw) return null
+  let v: unknown
+  try {
+    v = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null
+  const o = v as Record<string, unknown>
+  const code = typeof o.inviteCode === 'string' ? o.inviteCode.trim().toUpperCase() : ''
+  if (!isValidCode(code)) return null
+  const displayName = typeof o.displayName === 'string' ? o.displayName.trim().slice(0, 40) : ''
+  const joinedAt = typeof o.joinedAt === 'number' && Number.isFinite(o.joinedAt) ? o.joinedAt : 0
+  return { inviteCode: code, displayName, joinedAt }
+}
+
+/** Remember the joined league. Never throws: a write that fails simply forgets. */
+export function saveLeagueState(state: LeagueState): void {
+  try {
+    localStorage.setItem(
+      LEAGUE_KEY,
+      JSON.stringify({
+        inviteCode: state.inviteCode.trim().toUpperCase(),
+        displayName: state.displayName.trim().slice(0, 40),
+        joinedAt: state.joinedAt,
+      }),
+    )
+  } catch {
+    // private mode or a full quota: the league still exists server-side
+  }
+}
+
+/** Forget the joined league (leaving, or a reset). */
+export function clearLeagueState(): void {
+  try {
+    localStorage.removeItem(LEAGUE_KEY)
+  } catch {
+    // nothing to do
+  }
+}
+
 /**
  * Create a league: the invite code becomes the league document id. Writes the
- * league doc and this install's member doc. Returns the code and the league name.
+ * league doc and this install's member doc — with real stats when S is given,
+ * zeros otherwise (the first uploadMyStats replaces them). Remembering the join
+ * locally is what lets a finished workout know where to upload.
  */
-export async function createLeague(leagueName: string, displayName: string): Promise<{ inviteCode: string; name: string }> {
+export async function createLeague(leagueName: string, displayName: string, S?: State | null): Promise<{ inviteCode: string; name: string }> {
   const { db: database, fs: f, uid } = await needDb()
   const code = makeInviteCode()
   await f.setDoc(f.doc(database, `leagues/${code}`), { name: leagueName, createdAt: f.serverTimestamp() })
   await f.setDoc(f.doc(database, `leagues/${code}/members/${uid}`), {
-    ...statsForNewMember(displayName),
+    ...(S ? { ...leaderboardStats(S), name: displayName } : statsForNewMember(displayName)),
     updatedAt: f.serverTimestamp(),
   })
+  saveLeagueState({ inviteCode: code, displayName, joinedAt: Date.now() })
   return { inviteCode: code, name: leagueName }
 }
 
 /**
  * Join with an invite code. Returns null when no league has that code (the code
  * is the secret, so a miss simply means "not found"). Writing happens only to
- * this install's own member doc.
+ * this install's own member doc, with real stats when S is given.
  */
-export async function joinLeague(inviteCode: string, displayName: string): Promise<LeagueInfo | null> {
+export async function joinLeague(inviteCode: string, displayName: string, S?: State | null): Promise<LeagueInfo | null> {
   const { db: database, fs: f, uid } = await needDb()
   const code = inviteCode.trim().toUpperCase()
   const league = await f.getDoc(f.doc(database, `leagues/${code}`))
   if (!league.exists()) return null
   await f.setDoc(f.doc(database, `leagues/${code}/members/${uid}`), {
-    ...statsForNewMember(displayName),
+    ...(S ? { ...leaderboardStats(S), name: displayName } : statsForNewMember(displayName)),
     updatedAt: f.serverTimestamp(),
   })
+  saveLeagueState({ inviteCode: code, displayName, joinedAt: Date.now() })
   const name = (league.data() as { name?: unknown } | undefined)?.name
   return { name: typeof name === 'string' ? name : '' }
 }
 
-/** Leave: remove this install's member doc. The league itself stays for others. */
+/** Leave: remove this install's member doc, and forget the local join. The league itself stays for others. */
 export async function leaveLeague(inviteCode: string): Promise<void> {
   const { db: database, fs: f, uid } = await needDb()
   await f.deleteDoc(f.doc(database, `leagues/${inviteCode.trim().toUpperCase()}/members/${uid}`))
+  clearLeagueState()
 }
 
 /** Rename myself: update the name field of this install's member doc. */
@@ -166,8 +249,8 @@ export async function renameSelf(inviteCode: string, name: string): Promise<void
 }
 
 /**
- * Write this install's own member doc with freshly computed stats (Phase 2).
- * weekKey and dates come from the workout data, not the upload clock.
+ * Write this install's own member doc with freshly computed stats. weekKey and
+ * dates come from the workout data, not the upload clock.
  */
 export async function writeMemberStats(inviteCode: string, stats: MemberStats): Promise<void> {
   const { db: database, fs: f, uid } = await needDb()
@@ -175,6 +258,25 @@ export async function writeMemberStats(inviteCode: string, stats: MemberStats): 
     ...stats,
     updatedAt: f.serverTimestamp(),
   })
+}
+
+/**
+ * Compute this install's leaderboard numbers from local data and push them to
+ * the league it joined. Returns false — and never throws — when friends are
+ * off, no league is joined, or the write fails: this rides along with finishing
+ * a workout, and a leaderboard problem must never break that flow. Offline, the
+ * SDK queues the write in IndexedDB and it lands when the server is reachable.
+ */
+export async function uploadMyStats(S?: State | null): Promise<boolean> {
+  if (!friendsEnabled()) return false
+  const league = getLeagueState()
+  if (!league || !league.displayName.trim()) return false // the rules require a non-empty name
+  try {
+    await writeMemberStats(league.inviteCode, { ...leaderboardStats(S), name: league.displayName })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -195,7 +297,7 @@ export function subscribeMembers(inviteCode: string, onData: (members: LeagueMem
   }
 }
 
-/** Zeroed stats for a brand-new member doc; Phase 2 replaces them on first upload. */
+/** Zeroed stats for a brand-new member doc; the first uploadMyStats replaces them. */
 function statsForNewMember(name: string): MemberStats {
   return { name, weekKey: '', streak: 0, workoutsWeek: 0, volumeLbsWeek: 0, lastWorkoutDate: null }
 }

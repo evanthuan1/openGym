@@ -24,6 +24,7 @@ import { fmtSec, lastEntryFor, bestWeightFor, bestWeightForEntry, buildSets, eff
 import { usesBar, hasBarOverride, isNoBar, barTypeWeight, ownBarDefault, barPicks, withBarDefault, withStandardBars, defaultBarWeight, BAR_TYPES } from './lib/bar.ts'
 import { plateSizesFor, isPlateSize, isStandardPlate, withoutPlateSize, DEFAULT_PAIRS, pairsOf, ownsPlates, withPlatePairs, withStandardPlates, withLoadKind, loadKindFor, baseWeightFor, dropGrid } from './lib/plates.ts'
 import { toScale, rirOf, EFFORT_PRESETS, effortColor } from './lib/effort.ts'
+import { uploadMyStats } from './lib/leaderboard-firebase.ts'
 import { beep, vibrate } from './lib/sound.js'
 import { t, tn, dateLocale, instrFor, instrTranslated, descFor, exerciseNameFor, exerciseNameClass, getLang, useLang } from './lib/i18n.js'
 import { nameIn, said } from './lib/a11y-name.js'
@@ -5288,6 +5289,11 @@ function doFinishWorkout({ end: endAt, auto, kcal } = {}) {
     refillAfter(s, w)
   })
   useStore.getState().autoBackupNow()
+  // Friends leaderboard: push this workout's numbers to the league this install
+  // joined (lib/leaderboard-firebase.ts). uploadMyStats never throws — it returns
+  // a boolean — so the finish flow cannot break on it; with friends off it is a
+  // no-op, and offline the write queues in IndexedDB until the server is back.
+  void uploadMyStats(useStore.getState().S)
   useUI.getState().stopRest()
   // A hold still counting (a plank left unchecked, then Finish early) goes with the workout, as
   // on Discard: its bar is app-wide and would chime over the summary, and its callback writes
